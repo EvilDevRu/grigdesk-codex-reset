@@ -3,6 +3,8 @@ import { lstat, readFile, readdir } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
+import { drivers } from '../src/source.js';
+
 export const PACKAGE_ROOT = fileURLToPath(new URL('../', import.meta.url));
 const ROOTS = ['.gitignore', 'LICENSE', 'README.md', 'CHANGELOG.md', 'package.json', 'plugin.json',
   'server.js', 'src', 'docs', 'integration', 'scripts', 'tests'];
@@ -53,6 +55,7 @@ export async function checkRelease(root = PACKAGE_ROOT) {
   const manifest = await json('plugin.json');
   const pkg = await json('package.json');
   const files = await releaseFiles(root);
+  const sources = drivers.map((driver) => driver.homepage);
 
   assert.equal(manifest.id, 'codex-reset');
   assert.equal(manifest.api, 1);
@@ -67,7 +70,15 @@ export async function checkRelease(root = PACKAGE_ROOT) {
   }
 
   assert.deepEqual(manifest.entrypoints, { server: 'server.js' });
+  assert.equal(new Set(sources).size, sources.length, 'Источники должны быть уникальными');
   assert.deepEqual(manifest.contributes, {
+    settings: [{
+      key: 'source',
+      label: 'Источник данных',
+      type: 'select',
+      options: sources,
+      default: sources[0],
+    }],
     slots: [{
       slot: 'provider.popover.after-bars',
       kind: 'provider-usage',

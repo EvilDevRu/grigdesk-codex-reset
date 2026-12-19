@@ -1,10 +1,10 @@
 {
   "name": "@grigdesk/codex-reset",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "license": "MIT",
   "private": true,
   "type": "module",
-  "description": "Фоновый источник данных codexreset.org для GrigDesk, манифест v1",
+  "description": "Сбросы квоты Codex и прогнозы для GrigDesk, манифест v1",
   "repository": {
     "type": "git",
     "url": "https://github.com/EvilDevRu/grigdesk-codex-reset.git"

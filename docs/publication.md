@@ -1,6 +1,6 @@
 # Подготовка публикации
 
-Проект публикуется в приватном репозитории `EvilDevRu/grigdesk-codex-reset`.
+Проект публикуется в публичном репозитории `EvilDevRu/grigdesk-codex-reset`.
 Git-репозиторий разработки не является установленной копией плагина.
 До первого релиза версия пакета остаётся в ветке **0.1.x**.
 `check:release` отклоняет другую минорную или мажорную версию.
@@ -28,21 +28,18 @@ Git-репозиторий разработки не является устан
 
 ## Репозиторий и тег
 
-Следующие команды являются инструкцией для будущей публикации и не выполняются
-при проверке или упаковке. Они создают приватный репозиторий и отправляют код:
+После проверки состава изменений подготовьте коммит и тег. Команды ниже
+публикуют их в существующем репозитории. В notes.md поместите только запись текущей версии.
 
 ```bash
-gh repo create EvilDevRu/grigdesk-codex-reset --private --source=. --remote=origin
-git add .
-git commit -m "Release Codex Reset 0.1.4"
-git tag -a v0.1.4 -m "Codex Reset 0.1.4"
-git push -u origin main
-git push origin v0.1.4
-gh release create v0.1.4 --verify-tag --title "Codex Reset 0.1.4" --notes-file CHANGELOG.md
+git diff --cached --check
+git commit -m "feat: release Codex Reset 0.1.5"
+git tag -a v0.1.5 -m "Codex Reset 0.1.5"
+git push --atomic origin main refs/tags/v0.1.5
+gh release create v0.1.5 --verify-tag --title "Codex Reset 0.1.5" --notes-file notes.md
 ```
 
-Если remote или репозиторий уже существует, используйте его вместо повторного
-создания. Стабильный тег обязан указывать на проверенный коммит с той же версией
+Стабильный тег обязан указывать на проверенный коммит с той же версией
 в манифесте. Архив и соседний `.sha256` можно добавить к GitHub release.
 Для каталога GrigDesk нужны URL репозитория, тег, полный SHA, описание и иконка;
 добавление в каталог — отдельная операция.

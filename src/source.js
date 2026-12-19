@@ -1,163 +1,33 @@
-// С сайта читаются только скалярные данные сериализованного состояния.
-// Скрипты, HTML и ссылки источника никогда не исполняются.
-export const HOMEPAGE = 'https://codexreset.org/';
+import { codexReset } from './drivers/codexReset.js';
+
 export const TTL_MS = 60 * 60_000;
 export const TIMEOUT_MS = 15_000;
 export const MAX_BYTES = 2 * 1024 * 1024;
 
-const SOURCE_HOSTS = new Set(['x.com', 'twitter.com', 'openai.com', 'status.openai.com']);
-const RESET_KINDS = new Set(['forced-reset', 'compensation']);
-const SCALAR = /^([A-Za-z][A-Za-z0-9]*):\s*("(?:[^"\\]|\\.)*"|-?\d+(?:\.\d+)?|null)$/s;
+// Значение селекта служит ключом. Сеть получает только адреса из кода драйвера.
+// Первый драйвер применяется для установок без сохранённого выбора.
+export const drivers = [codexReset];
 
-/**
- * Находит только скалярные поля верхнего уровня объекта сериализатора.
- * Вложенные объекты и запятые/скобки внутри строк не меняют границы полей.
- */
-function fieldsAt(text, start) {
-  const fields = new Map();
-  let depth = 0;
-  let quoted = false;
-  let escaped = false;
-  let segment = start + 1;
-
-  for (let index = start; index < Math.min(text.length, start + 256 * 1024); index += 1) {
-    const char = text[index];
-
-    if (quoted) {
-      if (escaped) {
-        escaped = false;
-      } else if (char === '\\') {
-        escaped = true;
-      } else if (char === '"') {
-        quoted = false;
-      }
-
-      continue;
-    }
-
-    if (char === '"') {
-      quoted = true;
-      continue;
-    }
-
-    if (depth === 1 && (char === ',' || char === '}')) {
-      const match = SCALAR.exec(text.slice(segment, index).trim());
-
-      if (match) {
-        try {
-          fields.set(match[1], JSON.parse(match[2]));
-        } catch {
-          return null;
-        }
-      }
-
-      segment = index + 1;
-    }
-
-    if (char === '{' || char === '[') {
-      depth += 1;
-    } else if (char === '}' || char === ']') {
-      depth -= 1;
-    }
-
-    if (depth === 0) {
-      return fields;
-    }
-  }
-
-  return null;
-}
-
-function plainText(value) {
-  return typeof value === 'string'
-    ? value.replace(/[\x00-\x1f\x7f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 160)
-    : '';
-}
-
-/**
- * Ссылка на доказательство допускает только HTTPS и известные хосты.
- * Учётные данные, нестандартный порт и похожие имена доменов отбрасываются.
- */
-function sourceUrl(value) {
-  try {
-    const url = new URL(value);
-
-    if (url.protocol === 'https:' && SOURCE_HOSTS.has(url.hostname)
-      && !url.username && !url.password && !url.port) {
-      return url.href;
-    }
-  } catch {
-    return null;
-  }
-
-  return null;
-}
-
-function chance(value) {
-  return typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 100
-    ? value
-    : null;
-}
-
-/**
- * Восстанавливает последний состоявшийся сброс и прямые оценки сайта.
- * Назначения $R[n] нового сериализатора поддержаны без eval и без запуска страницы.
- */
-export function parsePage(html, now = Date.now()) {
-  let lastReset = null;
-
-  for (const match of html.matchAll(/\{id:"reset:(?:[^"\\]|\\.)*"/g)) {
-    const fields = fieldsAt(html, match.index);
-
-    if (!fields || !RESET_KINDS.has(fields.get('type'))) {
-      continue;
-    }
-
-    const stamp = fields.get('dateTime');
-    const at = typeof stamp === 'string' && /^\d{4}-\d{2}-\d{2}T/.test(stamp)
-      ? Date.parse(stamp)
-      : Number.NaN;
-
-    if (!Number.isFinite(at) || at > now || (lastReset && at <= Date.parse(lastReset.at))) {
-      continue;
-    }
-
-    lastReset = {
-      at: new Date(at).toISOString(),
-      title: plainText(fields.get('title')),
-      scope: plainText(fields.get('scope')),
-      sourceLabel: plainText(fields.get('sourceLabel')),
-      sourceUrl: sourceUrl(fields.get('sourceUrl')),
-    };
-  }
-
-  const forecast = /,forecast:\s*(?:\$R\[\d+\]=)?\{/.exec(html);
-  const fields = forecast ? fieldsAt(html, forecast.index + forecast[0].lastIndexOf('{')) : null;
-
-  return {
-    lastReset,
-    chance24h: chance(fields?.get('score24h')),
-    chance48h: chance(fields?.get('score48h')),
-  };
-}
+const RETRY_MS = TTL_MS / 10;
+const USER_AGENT = 'GrigDesk-Codex-Reset/0.1 (+https://grigdesk.com/)';
 
 /**
  * Читает поток с ограничением по фактическим байтам, включая распакованный ответ.
  * Content-Length используется только для раннего отказа, таймаут охватывает и тело.
  */
-async function readHtml(response, signal) {
+async function readJson(response, signal) {
   if (Number(response.headers.get('content-length')) > MAX_BYTES) {
     await response.body?.cancel();
 
     throw new Error('response_too_large');
   }
 
-  const chunks = [];
-  let size = 0;
-
   if (!response.body) {
     throw new Error('invalid_page');
   }
+
+  const chunks = [];
+  let size = 0;
 
   for await (const chunk of response.body) {
     signal.throwIfAborted();
@@ -172,147 +42,227 @@ async function readHtml(response, signal) {
 
   signal.throwIfAborted();
 
-  return Buffer.concat(chunks, size).toString('utf8');
+  try {
+    return JSON.parse(Buffer.concat(chunks, size).toString('utf8'));
+  } catch {
+    throw new Error('invalid_page');
+  }
 }
 
 /**
- * Хранит последний успешный снимок, объединяет запросы и ограничивает повторы.
- * Отказ сразу помечает сохранённые данные устаревшими; выключение отзывает запрос.
+ * Ограничение сервера может быть задано числом секунд или датой HTTP.
+ * Собственная пауза после ошибки остаётся минимальной и при отсутствии заголовка.
  */
-export function createSource({ fetchImpl = fetch, now = Date.now, timeoutMs = TIMEOUT_MS } = {}) {
+function retryAfter(response, now) {
+  const value = response.headers.get('retry-after');
+
+  if (response.status !== 429 || !value) {
+    return 0;
+  }
+
+  const until = /^\d+$/.test(value) ? now + Number(value) * 1000 : Date.parse(value);
+
+  return Number.isFinite(until) ? until : 0;
+}
+
+/**
+ * Выдаём только коды контракта, скрывая сообщения транспорта и текст ответа.
+ * Изолированный транспорт ядра ограничивает размер ещё до возврата Response.
+ */
+function errorCode(cause, signal) {
+  if (signal.aborted || cause?.name === 'TimeoutError') {
+    return 'timeout';
+  }
+  if (cause?.cause?.code === 'response_too_large') {
+    return 'response_too_large';
+  }
+
+  const known = ['http_error', 'invalid_page', 'response_too_large'];
+
+  return known.includes(cause?.message) ? cause.message : 'network_error';
+}
+
+/**
+ * Каждый ресурс драйвера имеет свой кэш, таймаут и паузу после ошибки.
+ * Чтение снимка и повторная подписка не инициируют дублирующий сетевой запрос.
+ */
+function createReader(resource, { fetchImpl, now, timeoutMs }) {
   let good = null;
   let error = null;
   let triedAt = null;
+  let nextTry = 0;
   let inflight = null;
   let controller = null;
-  let stopped = false;
-  let generation = 0;
 
   /**
-   * Возвращает снимок памяти и пересчитывает его свежесть без сетевых эффектов.
-   * Копия записи сброса не позволяет потребителю изменить внутренний кэш.
+   * Возраст вычисляется при чтении, даже если сеть пока не опрашивали.
+   * Источник также может сообщить, что его собственная лента уже устарела.
    */
   function peek() {
-    const at = now();
-
     return {
-      providerId: 'codex',
-      source: 'codexreset.org',
-      homepage: HOMEPAGE,
+      ...good?.parsed,
       fetchedAt: good ? new Date(good.at).toISOString() : null,
       checkedAt: triedAt === null ? null : new Date(triedAt).toISOString(),
-      stale: !good || Boolean(error) || at - good.at >= TTL_MS,
+      stale: !good || Boolean(error || good.parsed.stale) || now() - good.at >= TTL_MS,
       error,
-      lastReset: good?.parsed.lastReset ? { ...good.parsed.lastReset } : null,
-      chance24h: good?.parsed.chance24h ?? null,
-      chance48h: good?.parsed.chance48h ?? null,
     };
   }
 
   /**
-   * Запрос всегда идёт на фиксированную главную без перенаправлений и секретов.
-   * Ошибки транспорта преобразуются в коды, чужой текст ошибок наружу не передаётся.
+   * Отмена принадлежит конкретной попытке. Даже позднее завершение после
+   * повторного включения не меняет ни данные, ни паузу следующей попытки.
    */
-  async function request() {
-    const owner = generation;
-
-    triedAt = now();
-    controller = new AbortController();
-
-    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(timeoutMs)]);
+  async function request(owner) {
+    const signal = AbortSignal.any([owner.signal, AbortSignal.timeout(timeoutMs)]);
+    let retryAt = 0;
 
     try {
-      const response = await fetchImpl(HOMEPAGE, {
-        headers: { accept: 'text/html', 'user-agent': 'GrigDesk Codex Reset/0.1' },
+      const response = await fetchImpl(resource.url, {
+        headers: {
+          accept: 'application/json',
+          'user-agent': USER_AGENT,
+        },
         redirect: 'error',
+        credentials: 'omit',
         signal,
       });
 
       if (!response.ok) {
+        retryAt = retryAfter(response, now());
         await response.body?.cancel();
 
         throw new Error('http_error');
       }
 
-      const parsed = parsePage(await readHtml(response, signal), now());
+      const data = await readJson(response, signal);
+      const parsed = resource.parse(data, now());
 
       signal.throwIfAborted();
-
-      if (owner !== generation) {
-        return;
-      }
-
-      if (!parsed.lastReset && parsed.chance24h === null && parsed.chance48h === null) {
-        throw new Error('invalid_page');
-      }
-
-      good = { at: now(), parsed };
+      good = {
+        at: now(),
+        parsed,
+      };
       error = null;
+      nextTry = good.at + TTL_MS;
     } catch (cause) {
-      if (stopped || owner !== generation) {
-        return;
+      if (!owner.signal.aborted) {
+        error = errorCode(cause, signal);
+        nextTry = Math.max(now() + RETRY_MS, retryAt);
       }
-
-      const known = ['http_error', 'invalid_page', 'response_too_large'];
-
-      error = signal.aborted ? 'timeout' : known.includes(cause?.message) ? cause.message : 'network_error';
-    } finally {
-      controller = null;
     }
   }
 
   /**
-   * Объединяет читателей одной загрузки и учитывает TTL с паузой после ошибки.
-   * При остановке возвращает сохранённый снимок, не открывая новый запрос.
+   * Одна общая попытка обслуживает и таймер, и все одновременные чтения.
+   * Отменённая попытка освобождает только собственное место.
    */
   async function read() {
-    if (stopped) {
-      return peek();
+    if (inflight || now() < nextTry) {
+      return inflight;
     }
 
-    if (inflight) {
-      await inflight;
+    const owner = new AbortController();
 
-      return peek();
-    }
-
-    const fresh = good && now() - good.at < TTL_MS && !error;
-    const cooling = triedAt !== null && now() - triedAt < TTL_MS / 10;
-
-    if (!fresh && !cooling) {
-      inflight = request().finally(() => {
+    controller = owner;
+    triedAt = now();
+    inflight = request(owner).finally(() => {
+      if (controller === owner) {
+        controller = null;
         inflight = null;
-      });
-      await inflight;
-    }
+      }
+    });
 
-    return peek();
+    return inflight;
   }
 
   /**
-   * Отзывает сетевой запрос и поколение, затем ожидает его освобождения.
-   * Отменённая попытка не мешает новому запуску шестиминутной паузой.
+   * Освобождаем место до ожидания транспорта, чтобы немедленное включение
+   * могло начать новый запрос без паузы за отменённую попытку.
    */
   async function stop() {
-    stopped = true;
-    generation += 1;
+    const pending = inflight;
 
-    if (inflight) {
+    if (controller) {
       triedAt = null;
+      controller.abort();
+      controller = null;
+      inflight = null;
     }
 
-    controller?.abort();
-    await inflight;
-  }
-
-  function resume() {
-    stopped = false;
+    await pending;
   }
 
   return {
     read,
     peek,
     stop,
-    resume,
+  };
+}
+
+/**
+ * Сохраняет прежние поля общего сброса в корне снимка. Наблюдения выдач
+ * вынесены в banked, чтобы сбой одного ресурса не менял свежесть второго.
+ */
+export function createSource({
+  driver = drivers[0],
+  fetchImpl = fetch,
+  now = Date.now,
+  timeoutMs = TIMEOUT_MS,
+} = {}) {
+  const options = {
+    fetchImpl,
+    now,
+    timeoutMs,
+  };
+  const source = new URL(driver.homepage).hostname;
+  const forecast = createReader(driver.forecast, options);
+  const banked = driver.banked ? createReader(driver.banked, options) : null;
+  let stopped = false;
+
+  /**
+   * Отдаём копии вложенных данных. Истёкший срок анонса убираем и при чтении
+   * ещё свежего кэша, а при сбое проверки не показываем его как действующий.
+   */
+  function peek() {
+    const current = forecast.peek();
+    const deadline = current.deadlineAt;
+
+    return {
+      providerId: 'codex',
+      source,
+      homepage: driver.homepage,
+      fetchedAt: current.fetchedAt,
+      checkedAt: current.checkedAt,
+      stale: current.stale,
+      error: current.error,
+      lastReset: current.lastReset ? { ...current.lastReset } : null,
+      chance24h: current.chance24h ?? null,
+      chance48h: current.chance48h ?? null,
+      combined: current.combined ? { ...current.combined } : null,
+      deadlineAt: !current.stale && Date.parse(deadline) > now() ? deadline : null,
+      banked: banked ? {
+        lastGrantAt: null,
+        ...banked.peek(),
+      } : null,
+    };
+  }
+
+  return {
+    driver,
+    peek,
+    async read() {
+      if (!stopped) {
+        await Promise.all([forecast.read(), banked?.read()]);
+      }
+
+      return peek();
+    },
+    async stop() {
+      stopped = true;
+      await Promise.all([forecast.stop(), banked?.stop()]);
+    },
+    resume() {
+      stopped = false;
+    },
   };
 }

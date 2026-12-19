@@ -1,188 +1,263 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import { createSource, HOMEPAGE, MAX_BYTES, parsePage, TTL_MS } from '../src/source.js';
+import { codexReset } from '../src/drivers/codexReset.js';
+import { createSource, drivers, MAX_BYTES, TTL_MS } from '../src/source.js';
+import {
+  DEADLINE, FEED, FORECAST, GRANT_AT, HOMEPAGE, NOW, RESET_AT, feed, forecast, observation,
+} from './fixtures.mjs';
 
-const NOW = Date.parse('2026-11-04T12:00:00Z');
-const RESET_AT = '2026-10-28T06:29:38.000Z';
+const parseForecast = (data) => codexReset.forecast.parse(data, NOW);
+const parseBanked = (entries) => codexReset.banked.parse({ banked_observations: entries }, NOW);
 
-/**
- * Строит короткий пример обоих форматов сериализатора вместо копии чужой страницы.
- * Вложенные оценки отличаются от итоговых, чтобы проверить выбор нужного уровня.
- */
-function page({ assignment = true, url = 'https://x.com/example/status/1', date = RESET_AT } = {}) {
-  const record = {
-    id: 'reset:1',
-    dateTime: date,
-    title: 'Reset {done}, "ok"',
-    type: 'forced-reset',
-    scope: 'Shared/global',
-    sourceLabel: 'X',
-    sourceUrl: url,
-  };
-  const fields = Object.entries(record).map(([key, value]) => `${key}:${JSON.stringify(value)}`).join(',');
+test('два прогноза не смешиваются с оценкой анонса, выдачей или последним сбросом', () => {
+  const result = parseForecast(forecast);
 
-  return `<script>({history:[{${fields}}],forecast:${assignment ? '$R[248]=' : ''}{`
-    + 'breakdown:{score24h:99,score48h:100},reason:"a } , b",score24h:29,score48h:50}})</script>';
-}
-
-test('старый и текущий сериализаторы: итоговые оценки и строки со скобками', () => {
-  for (const assignment of [false, true]) {
-    const result = parsePage(page({ assignment }), NOW);
-
-    assert.equal(result.lastReset.at, RESET_AT);
-    assert.equal(result.lastReset.title, 'Reset {done}, "ok"');
-    assert.equal(result.chance24h, 29);
-    assert.equal(result.chance48h, 50);
-  }
+  assert.equal(result.lastReset.at, RESET_AT);
+  assert.equal(result.lastReset.sourceUrl, forecast.evidence[0].href);
+  assert.equal(result.lastReset.scope, 'global');
+  assert.equal(result.chance24h, 29);
+  assert.equal(result.chance48h, 50);
+  assert.deepEqual(result.combined, { chance24h: 40, chance48h: 65 });
+  assert.equal(result.deadlineAt, DEADLINE);
+  assert.equal(parseForecast({ ...forecast, latest_alert: null }).deadlineAt, null);
+  assert.equal(parseForecast({ ...forecast, reset_outlook: null }).combined, null);
+  assert.equal(parseForecast({
+    ...forecast,
+    reset_outlook: { ...forecast.reset_outlook, scope: 'other' },
+  }).combined, null);
+  assert.equal(parseForecast({
+    ...forecast,
+    latest_alert: { ...forecast.latest_alert, state: 'expired' },
+  }).deadlineAt, null);
 });
 
-test('будущие сбросы и опасные ссылки не становятся подтверждением', () => {
-  assert.equal(parsePage(page({ date: '2026-11-05T12:00:00Z' }), NOW).lastReset, null);
+test('будущая дата, некорректный календарь и посторонняя ссылка не считаются подтверждением', () => {
+  for (const date of [DEADLINE, '2026-02-31T12:00:00Z', '2026-10-10', 0, null]) {
+    assert.equal(parseForecast({ ...forecast, last_reset_at: date }).lastReset, null);
+  }
 
-  for (const url of ['javascript:alert(1)', 'https://x.com.evil.test/a', 'http://x.com/a',
+  for (const href of ['javascript:alert(1)', 'https://x.com.evil.test/a', 'http://x.com/a',
     'https://u:p@x.com/a', 'https://x.com:444/a']) {
-    assert.equal(parsePage(page({ url }), NOW).lastReset.sourceUrl, null);
+    const evidence = [{ code: 'last_reset', href }];
+
+    assert.equal(parseForecast({ ...forecast, evidence }).lastReset.sourceUrl, null);
   }
 });
 
-test('выбирается последний состоявшийся сброс, числа вне диапазона отвергаются', () => {
-  const html = page({ date: '2026-10-27T00:00:00Z' }) + page();
+test('границы процентов сохраняются, отсутствующие поля и чужие значения не заменяют прогноз', () => {
+  const result = parseForecast({ probabilities: { rounded_24h: 0, rounded_48h: 100 } });
 
-  assert.equal(parsePage(html, NOW).lastReset.at, RESET_AT);
-  assert.equal(parsePage(',forecast:{score24h:101,score48h:-1}', NOW).chance24h, null);
-  assert.equal(parsePage(',forecast:{score24h:101,score48h:-1}', NOW).chance48h, null);
-  assert.equal(parsePage(',forecast:{score24h:0,score48h:100}', NOW).chance24h, 0);
-  assert.equal(parsePage(',forecast:{nested:{score24h:99}}', NOW).chance24h, null);
-  assert.equal(parsePage(',forecast:{score24h:42', NOW).chance24h, null);
+  assert.equal(result.chance24h, 0);
+  assert.equal(result.chance48h, 100);
+
+  for (const value of [-1, 101, '42', null, false, NaN]) {
+    const probabilities = { rounded_24h: value, rounded_48h: value };
+    const parsed = parseForecast({ ...forecast, probabilities });
+
+    assert.equal(parsed.chance24h, null);
+    assert.equal(parsed.chance48h, null);
+    assert.throws(() => parseForecast({ probabilities }), /invalid_page/);
+  }
+
+  assert.throws(() => parseForecast({ reset_outlook: forecast.reset_outlook }), /invalid_page/);
 });
 
-test('произвольный скрипт сайта не исполняется', () => {
-  const html = '<script>globalThis.__codexResetExecution = true;</script>' + page();
+test('выдача требует наблюдения на контрольном аккаунте, учитывается самая поздняя дата', () => {
+  const result = parseBanked([
+    { ...observation, at: DEADLINE },
+    {
+      ...observation,
+      at: new Date(NOW).toISOString(),
+      banked_state: 'announced',
+    },
+    observation,
+    {
+      ...observation,
+      source: 'live',
+      at: new Date(NOW).toISOString(),
+    },
+    { ...observation, at: RESET_AT },
+  ]);
 
-  assert.equal(parsePage(html, NOW).chance48h, 50);
-  assert.equal(globalThis.__codexResetExecution, undefined);
+  assert.equal(result.lastGrantAt, GRANT_AT);
+  assert.equal(parseBanked([]).lastGrantAt, null);
+  assert.throws(() => parseBanked([{ ...observation, banked_state: 'arriving' }]), /invalid_page/);
+  assert.throws(() => parseBanked([null, {}, { ...observation, at: DEADLINE }]), /invalid_page/);
 });
 
-test('один запрос на несколько читателей, часовой кэш и фиксированный адрес', async () => {
+test('по одному запросу на ресурс, фиксированные адреса, часовой кэш и истечение срока', async () => {
   let at = NOW;
-  let calls = 0;
-  const source = createSource({ now: () => at, fetchImpl: async (url, options) => {
-    calls += 1;
-    assert.equal(url, HOMEPAGE);
-    assert.equal(options.redirect, 'error');
-    assert.equal(options.headers.authorization, undefined);
+  const calls = [];
+  const source = createSource({
+    now: () => at,
+    fetchImpl: async (url, options) => {
+      calls.push({ url, options });
 
-    return new Response(page());
-  } });
-
+      return Response.json(url === FORECAST ? forecast : feed);
+    },
+  });
   const results = await Promise.all([source.read(), source.read(), source.read()]);
 
-  assert.equal(calls, 1);
-  assert.ok(results.every((entry) => entry.chance24h === 29 && !entry.stale));
+  assert.deepEqual(drivers.map((driver) => driver.homepage), [HOMEPAGE]);
+  assert.deepEqual(calls.map(({ url }) => url), [FORECAST, FEED]);
+  assert.ok(results.every((entry) => entry.chance24h === 29 && !entry.stale && !entry.banked.stale));
+
+  for (const { options } of calls) {
+    assert.equal(options.redirect, 'error');
+    assert.equal(options.credentials, 'omit');
+    assert.equal(options.headers.authorization, undefined);
+    assert.equal(options.headers.cookie, undefined);
+    assert.equal(options.headers.accept, 'application/json');
+    assert.match(options.headers['user-agent'], /GrigDesk.*https:/);
+  }
+
+  assert.equal(results[0].deadlineAt, DEADLINE);
+  results[0].lastReset.at = 'changed';
+  results[0].combined.chance24h = 99;
+  results[0].banked.lastGrantAt = 'changed';
+  at = Date.parse(DEADLINE);
+
+  const cached = await source.read();
+
+  assert.equal(cached.deadlineAt, null);
+  assert.equal(cached.lastReset.at, RESET_AT);
+  assert.equal(cached.combined.chance24h, 40);
+  assert.equal(cached.banked.lastGrantAt, GRANT_AT);
+  assert.equal(calls.length, 2);
+  at = NOW + TTL_MS;
   await source.read();
-  assert.equal(calls, 1);
-  at += TTL_MS;
-  await source.read();
-  assert.equal(calls, 2);
+  assert.equal(calls.length, 4);
   await source.stop();
 });
 
-test('ошибка сохраняет данные с пометкой stale и ограничивает повторы', async () => {
+test('сбой одного ресурса оставляет свежим другой, повторяются только неудачные запросы', async () => {
   let at = NOW;
-  let calls = 0;
-  const source = createSource({ now: () => at, fetchImpl: async () => {
-    calls += 1;
+  const calls = [];
+  const source = createSource({
+    now: () => at,
+    fetchImpl: async (url) => {
+      calls.push(url);
 
-    return new Response(calls === 1 ? page() : 'unavailable', { status: calls === 1 ? 200 : 503 });
-  } });
+      if (at === NOW + TTL_MS && url === FEED) {
+        return new Response('unavailable', { status: 503 });
+      }
+      if (at === NOW + 2 * TTL_MS && url === FORECAST) {
+        return new Response('<script>globalThis.__codexResetExecution = true;</script>');
+      }
 
-  await source.read();
-  at += TTL_MS;
-
-  const failed = await source.read();
-
-  assert.equal(failed.error, 'http_error');
-  assert.equal(failed.stale, true);
-  assert.equal(failed.lastReset.at, RESET_AT);
-  await source.read();
-  assert.equal(calls, 2);
-  at += TTL_MS / 10;
-  await source.read();
-  assert.equal(calls, 3);
-  await source.stop();
-});
-
-test('смена вёрстки не подменяет успешные данные пустым ответом', async () => {
-  let at = NOW;
-  let calls = 0;
-  const source = createSource({ now: () => at, fetchImpl: async () => {
-    calls += 1;
-
-    return new Response(calls === 1 ? page() : '<html>new layout</html>');
-  } });
-
+      return Response.json(url === FORECAST ? forecast : feed);
+    },
+  });
   const first = await source.read();
 
   at += TTL_MS;
 
-  const failed = await source.read();
+  const staleFeed = await source.read();
 
-  assert.equal(failed.error, 'invalid_page');
-  assert.equal(failed.fetchedAt, first.fetchedAt);
-  assert.equal(failed.chance24h, 29);
+  assert.equal(staleFeed.stale, false);
+  assert.equal(staleFeed.banked.error, 'http_error');
+  assert.equal(staleFeed.banked.stale, true);
+  assert.equal(staleFeed.banked.lastGrantAt, GRANT_AT);
+  assert.equal(staleFeed.banked.fetchedAt, first.banked.fetchedAt);
+  await source.read();
+  assert.equal(calls.length, 4);
+  at += TTL_MS / 10;
+  assert.equal((await source.read()).banked.stale, false);
+  assert.deepEqual(calls, [FORECAST, FEED, FORECAST, FEED, FEED]);
+  at = NOW + 2 * TTL_MS;
+
+  const staleForecast = await source.read();
+
+  assert.equal(staleForecast.error, 'invalid_page');
+  assert.equal(staleForecast.stale, true);
+  assert.equal(staleForecast.fetchedAt, staleFeed.fetchedAt);
+  assert.equal(staleForecast.chance24h, 29);
+  assert.equal(staleForecast.banked.stale, false);
+  assert.equal(globalThis.__codexResetExecution, undefined);
+  await source.stop();
+});
+
+test('ограничение Retry-After и собственная пометка устаревшей ленты учитываются отдельно', async () => {
+  let at = NOW;
+  let attempts = 0;
+  const source = createSource({
+    now: () => at,
+    fetchImpl: async (url) => {
+      if (url === FEED) {
+        return Response.json({ ...feed, stale: true });
+      }
+
+      attempts += 1;
+
+      return new Response(null, {
+        status: 429,
+        headers: { 'Retry-After': '900' },
+      });
+    },
+  });
+  const signal = await source.read();
+
+  assert.equal(signal.error, 'http_error');
+  assert.equal(signal.banked.stale, true);
+  assert.equal(signal.banked.lastGrantAt, GRANT_AT);
+  at += TTL_MS / 10;
+  await source.read();
+  assert.equal(attempts, 1);
+  at = NOW + 900_000;
+  await source.read();
+  assert.equal(attempts, 2);
   await source.stop();
 });
 
 test('размер ограничен по заголовку и по потоку без Content-Length', async () => {
   for (const header of [false, true]) {
-    const source = createSource({ now: () => NOW, fetchImpl: async () => new Response(
-      'x'.repeat(MAX_BYTES + 1),
-      { headers: header ? { 'content-length': String(MAX_BYTES + 1) } : {} },
-    ) });
+    const source = createSource({
+      now: () => NOW,
+      fetchImpl: async () => new Response(
+        'x'.repeat(MAX_BYTES + 1),
+        { headers: header ? { 'content-length': String(MAX_BYTES + 1) } : {} },
+      ),
+    });
 
     assert.equal((await source.read()).error, 'response_too_large');
     await source.stop();
   }
 });
 
-test('выключение прерывает запрос; быстрое включение не принимает старый ответ', async () => {
-  let started;
-  const ready = new Promise((resolve) => {
-    started = resolve;
-  });
+test('быстрое включение не принимает запоздалый ответ отменённого поколения', async () => {
+  const pending = Promise.withResolvers();
   let calls = 0;
-  const source = createSource({ now: () => NOW, fetchImpl: async (_url, { signal }) => {
-    calls += 1;
+  const source = createSource({
+    now: () => NOW,
+    fetchImpl: async (url) => {
+      calls += 1;
 
-    if (calls > 1) {
-      return new Response(page());
-    }
+      if (calls <= 2) {
+        await pending.promise;
 
-    started();
-    await new Promise((resolve) => signal.addEventListener('abort', resolve, { once: true }));
+        return Response.json(url === FORECAST ? { ...forecast, last_reset_at: GRANT_AT } : {});
+      }
 
-    return new Response(page({ date: '2026-10-29T00:00:00Z' }));
-  } });
-
+      return Response.json(url === FORECAST ? forecast : feed);
+    },
+  });
   const reading = source.read();
-
-  await ready;
-
   const stopping = source.stop();
 
   source.resume();
+  await source.read();
+  pending.resolve();
   await stopping;
   await reading;
-  assert.equal(source.peek().lastReset, null);
-  assert.equal(source.peek().error, null);
-  assert.equal((await source.read()).lastReset.at, RESET_AT);
+  assert.equal(source.peek().lastReset.at, RESET_AT);
+  assert.equal(source.peek().banked.error, null);
   await source.stop();
   await source.read();
-  assert.equal(calls, 2);
+  assert.equal(calls, 4);
 });
 
-test('таймаут действует во время получения ответа', async () => {
+test('таймаут действует на оба запроса и не возвращает текст внешней ошибки', async () => {
   const source = createSource({
     now: () => NOW,
     timeoutMs: 20,
@@ -194,7 +269,10 @@ test('таймаут действует во время получения от�
   const keeper = setTimeout(() => {}, 1000);
 
   try {
-    assert.equal((await source.read()).error, 'timeout');
+    const result = await source.read();
+
+    assert.equal(result.error, 'timeout');
+    assert.equal(result.banked.error, 'timeout');
   } finally {
     clearTimeout(keeper);
     await source.stop();

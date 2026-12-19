@@ -1,14 +1,23 @@
 {
   "id": "codex-reset",
   "api": 1,
-  "version": "0.1.4",
+  "version": "0.1.5",
   "name": "Codex Reset",
-  "description": "Фоновый сбор данных codexreset.org о сбросах и прогнозах",
+  "description": "Общие сбросы квоты Codex, выдача сбросов в запас и прогноз на 24 и 48 часов",
   "category": "dev",
   "icon": "docs/assets/codex-reset.png",
   "engines": { "grigdesk": ">=0.1.0" },
   "entrypoints": { "server": "server.js" },
   "contributes": {
+    "settings": [
+      {
+        "key": "source",
+        "label": "Источник данных",
+        "type": "select",
+        "options": ["https://codex-reset.com/"],
+        "default": "https://codex-reset.com/"
+      }
+    ],
     "slots": [
       { "slot": "provider.popover.after-bars", "kind": "provider-usage", "default": true }
     ]

@@ -1,10 +1,14 @@
 import assert from 'node:assert/strict';
-import { copyFile, cp, mkdir, mkdtemp, rm } from 'node:fs/promises';
+import { copyFile, cp, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+
+import plugin from '../server.js';
+import { drivers } from '../src/source.js';
+import { FEED, FORECAST, GRANT_AT, HOMEPAGE, feed, forecast } from './fixtures.mjs';
 
 const SOURCE_ROOT = process.env.GRIGDESK_SOURCE_ROOT;
 
@@ -25,28 +29,43 @@ const { parseProviderPluginUsage, localizeProviderPluginResource } = await impor
   path.join(SOURCE_ROOT, 'shared/plugins/providerUsageResources.ts'),
 ).href);
 const PLUGIN_ROOT = fileURLToPath(new URL('../', import.meta.url));
-const PAGE = ',forecast:$R[1]={score24h:29,score48h:50}';
 
 /**
  * Загружает копию поставки настоящим runtime, без рабочей папки приложения.
  * Внешняя сеть заменена фикстурой только в тестовом процессе.
  */
-async function fixture(t, fetchImpl = async () => new Response(PAGE)) {
+async function fixture(t, fetchForecast = async () => Response.json(forecast)) {
   const root = await mkdtemp(path.join(os.tmpdir(), 'grigdesk-codex-reset-test-'));
   const directory = path.join(root, 'codex-reset');
 
   await mkdir(directory);
 
-  for (const file of ['plugin.json', 'package.json', 'server.js']) {
+  for (const file of ['plugin.json', 'package.json']) {
     await copyFile(path.join(PLUGIN_ROOT, file), path.join(directory, file));
   }
 
+  // Ядро изолирует fetch в дочернем процессе. Временная точка входа подставляет
+  // транспорт теста до запуска фонового опроса и оставляет прочие сервисы ядра.
+  await copyFile(path.join(PLUGIN_ROOT, 'server.js'), path.join(directory, 'originalServer.js'));
+  await writeFile(path.join(directory, 'server.js'), [
+    "import plugin from './originalServer.js';",
+    'export default async function fixturePlugin(app, options) {',
+    '  await plugin(app, { ...options, core: { ...options.core, fetch: globalThis.fetch } });',
+    '}',
+  ].join('\n'));
   await cp(path.join(PLUGIN_ROOT, 'src'), path.join(directory, 'src'), { recursive: true });
   await mkdir(path.join(directory, 'docs/assets'), { recursive: true });
   await copyFile(path.join(PLUGIN_ROOT, 'docs/assets/codex-reset.png'),
     path.join(directory, 'docs/assets/codex-reset.png'));
   t.after(() => rm(root, { recursive: true, force: true }));
-  t.mock.method(globalThis, 'fetch', fetchImpl);
+
+  const requests = [];
+
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    requests.push(url);
+
+    return url === FEED ? Response.json(feed) : fetchForecast(url, init);
+  });
 
   const events = [];
   const app = Fastify({ logger: false });
@@ -74,6 +93,11 @@ async function fixture(t, fetchImpl = async () => new Response(PAGE)) {
     payload: { enabled },
   });
   const signals = () => events.filter((entry) => entry.event === 'plugin-event');
+  const save = (values) => app.inject({
+    method: 'PUT',
+    url: '/api/plugins/codex-reset/settings',
+    payload: { values },
+  });
 
   return {
     app,
@@ -81,6 +105,8 @@ async function fixture(t, fetchImpl = async () => new Response(PAGE)) {
     directory,
     toggle,
     signals,
+    save,
+    requests,
   };
 }
 
@@ -89,7 +115,7 @@ test('манифест v1: сервер, явный слот, PNG-иконка �
   const host = await fixture(t, async () => {
     calls += 1;
 
-    return new Response(PAGE);
+    return Response.json(forecast);
   });
   const manifests = await scanUserPlugins(host.root, undefined, '0.1.0');
   const manifest = manifests.find((entry) => entry.id === 'codex-reset');
@@ -112,10 +138,15 @@ test('манифест v1: сервер, явный слот, PNG-иконка �
 
   assert.equal(signal.statusCode, 200);
   assert.equal(signal.json().chance24h, 29);
+  assert.equal(signal.json().source, 'codex-reset.com');
+  assert.equal(signal.json().homepage, HOMEPAGE);
+  assert.equal(signal.json().banked.lastGrantAt, GRANT_AT);
+  assert.equal(signal.json().combined.chance48h, 65);
   assert.equal(calls, 1);
   assert.equal(host.signals().length, 1);
   assert.equal(host.signals()[0].data.pluginId, 'codex-reset');
   assert.equal(host.signals()[0].data.event, 'signal');
+  assert.deepEqual(host.signals()[0].data.data, signal.json());
 
   const card = (await host.app.inject('/api/plugins')).json().plugins
     .find((entry) => entry.id === 'codex-reset');
@@ -134,6 +165,12 @@ test('манифест v1: сервер, явный слот, PNG-иконка �
 
   assert.equal(popup.statusCode, 200);
   assert.equal(popup.json().resources[1].summary, '29 % / 50 %');
+
+  const rows = parseProviderPluginUsage('codex-reset', popup.json());
+
+  assert.equal(rows[0].controls[0].href, HOMEPAGE);
+  assert.equal(localizeProviderPluginResource(rows[2], 'en').label, 'Banked reset granted');
+  assert.equal(rows[3].summary, '40 % / 65 %');
   assert.deepEqual(other.json(), { resources: [] });
   assert.equal(calls, 1);
   assert.equal((await host.toggle(false)).statusCode, 200);
@@ -147,7 +184,7 @@ test('манифест v1: сервер, явный слот, PNG-иконка �
 test('установщик принимает пакет v1 с сервером, слотом и растровой иконкой без npm', async (t) => {
   const host = await fixture(t);
   const result = await validatePluginPackage(host.directory, {
-    version: '0.1.4',
+    version: '0.1.5',
     expectedId: 'codex-reset',
     reservedIds: new Set(),
     grigDeskVersion: '0.1.0',
@@ -170,7 +207,7 @@ test('всплывашка пересчитывает давность из кэ
   const host = await fixture(t, async () => {
     calls += 1;
 
-    return new Response(`{id:"reset:1",dateTime:"${resetAt}",type:"forced-reset"}${PAGE}`);
+    return Response.json({ ...forecast, last_reset_at: resetAt });
   });
   const url = '/api/ext/codex-reset/provider-usage?providerId=codex';
   const first = await host.app.inject(url);
@@ -202,7 +239,7 @@ test('параллельные читатели получают один сет
     started.resolve();
     await response.promise;
 
-    return new Response(PAGE);
+    return Response.json(forecast);
   });
 
   await host.app.ready();
@@ -235,7 +272,7 @@ test('выключение отменяет фон до публикации, п
       signal.throwIfAborted();
     }
 
-    return new Response(PAGE);
+    return Response.json(forecast);
   });
 
   await host.app.ready();
@@ -250,4 +287,100 @@ test('выключение отменяет фон до публикации, п
   assert.equal(signal.json().chance24h, 29);
   assert.equal(calls, 2);
   assert.equal(host.signals().length, 1);
+});
+
+test('селект в настройках, применение и отказ неизвестному адресу без запроса', async (t) => {
+  const host = await fixture(t);
+  const card = async () => (await host.app.inject('/api/plugins')).json().plugins
+    .find((entry) => entry.id === 'codex-reset');
+  const initial = await card();
+
+  assert.deepEqual(initial.settings, [{
+    key: 'source',
+    label: 'Источник данных',
+    type: 'select',
+    options: [HOMEPAGE],
+    default: HOMEPAGE,
+  }]);
+  assert.deepEqual(initial.values, { source: HOMEPAGE });
+  assert.equal((await host.save({ source: HOMEPAGE })).statusCode, 200);
+  assert.equal((await host.save({})).statusCode, 200);
+
+  for (const source of ['https://unlisted.example/', '__proto__', null, [HOMEPAGE]]) {
+    const rejected = await host.save({ source });
+
+    assert.equal(rejected.statusCode, 400);
+    assert.equal(rejected.json().error, 'unknown_reset_source');
+  }
+
+  const status = (await host.app.inject('/api/ext/codex-reset/status')).json();
+
+  assert.deepEqual((await card()).values, { source: HOMEPAGE });
+  assert.equal(status.homepage, HOMEPAGE);
+  assert.equal(status.banked.lastGrantAt, GRANT_AT);
+  assert.deepEqual(host.requests, [FORECAST, FEED]);
+});
+
+test('выбранный драйвер, отмена смены и переход на другой источник без старого кэша', async (t) => {
+  const alternative = {
+    homepage: 'https://other.example/',
+    forecast: {
+      url: 'https://other.example/stats',
+      parse: (data) => ({ chance24h: data.example }),
+    },
+  };
+  const app = Fastify({ logger: false });
+  const lifecycle = {};
+  const calls = [];
+  const events = [];
+
+  drivers.push(alternative);
+  t.after(() => drivers.pop());
+  t.after(() => app.close());
+  app.decorate('pluginSettings', () => ({ source: alternative.homepage }));
+  t.mock.method(globalThis, 'fetch', () => {
+    throw new Error('Вместо транспорта ядра вызван native fetch');
+  });
+  await app.register(plugin, {
+    lifecycle,
+    core: {
+      emit: (_name, signal) => events.push(signal),
+      /**
+       * Другой формат ответа проверяет, что переключился именно разбор данных.
+       * Оба варианта должны обращаться только к предоставленному транспорту.
+       */
+      async fetch(url) {
+        calls.push(url);
+
+        if (url === alternative.forecast.url) {
+          return Response.json({ example: 7 });
+        }
+
+        return Response.json(url === FORECAST ? forecast : feed);
+      },
+    },
+  });
+
+  const other = (await app.inject('/signal')).json();
+  const change = { values: { source: HOMEPAGE } };
+
+  assert.equal(other.chance24h, 7);
+  assert.equal(other.banked, null);
+  assert.equal(other.source, 'other.example');
+  await (await lifecycle.prepareChange(change)).rollback();
+  assert.equal((await app.inject('/signal')).json().chance24h, 7);
+  assert.deepEqual(calls, [alternative.forecast.url]);
+
+  const transition = await lifecycle.prepareChange(change);
+
+  transition.commit();
+  assert.equal((await app.inject('/status')).json().chance24h, null);
+  await transition.afterCommit();
+
+  const signal = (await app.inject('/signal')).json();
+
+  assert.equal(signal.chance24h, 29);
+  assert.equal(signal.banked.lastGrantAt, GRANT_AT);
+  assert.deepEqual(calls, [alternative.forecast.url, FORECAST, FEED]);
+  assert.deepEqual(events.map((event) => event.homepage), [alternative.homepage, HOMEPAGE]);
 });
