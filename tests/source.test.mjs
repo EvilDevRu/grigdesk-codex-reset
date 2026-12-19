@@ -20,6 +20,7 @@ test('два прогноза не смешиваются с оценкой ан
   assert.equal(result.chance48h, 50);
   assert.deepEqual(result.combined, { chance24h: 40, chance48h: 65 });
   assert.equal(result.deadlineAt, DEADLINE);
+  assert.equal(result.deadlineScore, 93);
   assert.equal(parseForecast({ ...forecast, latest_alert: null }).deadlineAt, null);
   assert.equal(parseForecast({ ...forecast, reset_outlook: null }).combined, null);
   assert.equal(parseForecast({
@@ -30,6 +31,22 @@ test('два прогноза не смешиваются с оценкой ан
     ...forecast,
     latest_alert: { ...forecast.latest_alert, state: 'expired' },
   }).deadlineAt, null);
+});
+
+test('оценка относится только к действующему анонсу с явным сроком', () => {
+  const alert = forecast.latest_alert;
+  const parse = (patch) => parseForecast({ ...forecast, latest_alert: { ...alert, ...patch } });
+
+  assert.equal(parse({ score: 83 }).deadlineScore, 83);
+  assert.equal(parse({ state: 'expired' }).deadlineScore, null);
+  assert.equal(parse({ window: null }).deadlineScore, null);
+
+  for (const score of [null, undefined, '93', 120, 45]) {
+    const result = parse({ score });
+
+    assert.equal(result.deadlineAt, DEADLINE);
+    assert.equal(result.deadlineScore, null);
+  }
 });
 
 test('будущая дата, некорректный календарь и посторонняя ссылка не считаются подтверждением', () => {
@@ -113,6 +130,7 @@ test('по одному запросу на ресурс, фиксированн
   }
 
   assert.equal(results[0].deadlineAt, DEADLINE);
+  assert.equal(results[0].deadlineScore, 93);
   results[0].lastReset.at = 'changed';
   results[0].combined.chance24h = 99;
   results[0].banked.lastGrantAt = 'changed';
@@ -121,6 +139,7 @@ test('по одному запросу на ресурс, фиксированн
   const cached = await source.read();
 
   assert.equal(cached.deadlineAt, null);
+  assert.equal(cached.deadlineScore, null);
   assert.equal(cached.lastReset.at, RESET_AT);
   assert.equal(cached.combined.chance24h, 40);
   assert.equal(cached.banked.lastGrantAt, GRANT_AT);

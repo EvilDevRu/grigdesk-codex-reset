@@ -19,7 +19,9 @@
 В прогнозе дополнительно читаются только распознанные поля.
 
 - `latest_alert` с `kind: watch`, `state: active` и `window.target_kind: deadline`
-  даёт `deadlineAt` из будущего `window.target_at`. При каждом чтении проверяется срок.
+  даёт `deadlineAt` из будущего `window.target_at`. Из этого же анонса берётся
+  `score` для `deadlineScore`. Схема допускает 83 и 93. Отсутствие оценки
+  не скрывает срок. При каждом чтении проверяется срок и свежесть обоих полей.
 - Если `reset_outlook.scope` равен `global_or_new_banked`, пара
   `reset_outlook.probabilities.rounded_24h` и `rounded_48h` даёт совместный прогноз
   `combined`. Этот дополнительный блок может исчезнуть без потери основного прогноза.

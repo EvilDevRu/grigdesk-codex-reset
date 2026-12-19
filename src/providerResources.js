@@ -50,6 +50,65 @@ function forecastSummary(values) {
 }
 
 /**
+ * Срок задаёт верхнюю границу ожидания. Округление вверх не даёт показать
+ * ноль минут до закрытия окна даже при чтении в последнюю секунду.
+ */
+function countdown(remaining, locale) {
+  const total = Math.ceil(remaining / 60_000);
+  const hours = Math.floor(total / 60);
+  const minutes = total % 60;
+  const ru = locale === 'ru';
+
+  return [
+    hours && `${hours}${ru ? ' ч' : 'h'}`,
+    minutes && `${minutes}${ru ? ' мин' : 'm'}`,
+  ].filter(Boolean).join(' ');
+}
+
+/**
+ * При действующем анонсе главное значение строки — оставшееся время.
+ * Часовой пояс браузера неизвестен серверному плагину, поэтому указываем смещение явно.
+ */
+function resetText(signal, now, remaining, locale) {
+  const ru = locale === 'ru';
+  const age = resetAge(signal.lastReset?.at, now, locale);
+
+  if (!remaining) {
+    return {
+      label: ru ? 'Последний общий сброс' : 'Last global reset',
+      summary: age || (ru ? 'Нет данных' : 'No data'),
+      note: '',
+    };
+  }
+
+  const deadline = new Intl.DateTimeFormat(ru ? 'ru' : 'en-GB', {
+    day: 'numeric',
+    month: 'short',
+    hour: '2-digit',
+    minute: '2-digit',
+    timeZoneName: 'shortOffset',
+  }).format(new Date(signal.deadlineAt));
+  const duration = countdown(remaining, locale);
+  const score = signal.deadlineScore == null ? '' : percentage(signal.deadlineScore);
+
+  if (ru) {
+    return {
+      label: 'Общий сброс квоты',
+      summary: `в течение ${duration}`,
+      note: `По анонсу — до ${deadline}${score ? ` (оценка сайта ${score})` : ''}.`
+        + (age ? ` Предыдущий сброс — ${age}.` : ''),
+    };
+  }
+
+  return {
+    label: 'Global quota reset',
+    summary: `within ${duration}`,
+    note: `Announced for ${deadline} or earlier${score ? ` (site estimate ${score})` : ''}.`
+      + (age ? ` Previous reset ${age}.` : ''),
+  };
+}
+
+/**
  * Строка получает свежесть именно своего ресурса. При отказе ленты выдач
  * предупреждение относится только к ней, при отказе прогноза — к обеим оценкам.
  */
@@ -77,28 +136,28 @@ function resource(key, snapshot, ru, en) {
  * выдач и совместным прогнозом, всего в слоте допустимо четыре строки.
  */
 export function providerResources(signal, now = Date.now()) {
-  const deadline = dateLabel(signal.deadlineAt);
-  const last = resource('last-reset', signal, {
-    label: 'Общий сброс квоты',
-    summary: resetAge(signal.lastReset?.at, now, 'ru') || 'Нет данных',
-    note: deadline ? `Следующий по анонсу — до ${deadline}.` : '',
-  }, {
-    label: 'Global quota reset',
-    summary: resetAge(signal.lastReset?.at, now, 'en') || 'No data',
-    note: deadline ? `Next reset announced for ${deadline} or earlier.` : '',
-  });
+  const untilDeadline = Date.parse(signal.deadlineAt) - now;
+  const remaining = !signal.stale && untilDeadline > 0 ? untilDeadline : 0;
+  const reset = resource('last-reset', signal,
+    resetText(signal, now, remaining, 'ru'),
+    resetText(signal, now, remaining, 'en'),
+  );
   const forecast = resource('forecast', signal, {
     label: 'Сброс квоты · 24 / 48 ч',
     summary: forecastSummary(signal),
-    note: 'Оценка модели. Сброс не гарантирован.',
+    note: remaining > 0
+      ? 'По истории сбросов, без учёта анонса.'
+      : 'Оценка модели. Сброс не гарантирован.',
   }, {
     label: 'Quota reset · 24 / 48 h',
-    note: 'Model estimate. A reset is not guaranteed.',
+    note: remaining > 0
+      ? 'The historical estimate excludes the announcement.'
+      : 'Model estimate. A reset is not guaranteed.',
   });
-  const rows = [last, forecast];
+  const rows = [reset, forecast];
   const { banked, combined } = signal;
 
-  last.controls = [{
+  reset.controls = [{
     id: 'source',
     kind: 'link',
     label: signal.source,
@@ -121,10 +180,10 @@ export function providerResources(signal, now = Date.now()) {
     rows.push(resource('combined-forecast', signal, {
       label: 'Сброс или «банка» · 24 / 48 ч',
       summary: forecastSummary(combined),
-      note: 'Вероятность хотя бы одного из двух событий.',
+      note: 'Вероятность хотя бы одного события по истории сбросов и выдач.',
     }, {
       label: 'Reset or banked grant · 24 / 48 h',
-      note: 'Chance of at least one of the two events.',
+      note: 'Chance of either event based on past resets and grants.',
     }));
   }
 

@@ -225,7 +225,7 @@ export function createSource({
    */
   function peek() {
     const current = forecast.peek();
-    const deadline = current.deadlineAt;
+    const active = !current.stale && Date.parse(current.deadlineAt) > now();
 
     return {
       providerId: 'codex',
@@ -239,7 +239,8 @@ export function createSource({
       chance24h: current.chance24h ?? null,
       chance48h: current.chance48h ?? null,
       combined: current.combined ? { ...current.combined } : null,
-      deadlineAt: !current.stale && Date.parse(deadline) > now() ? deadline : null,
+      deadlineAt: active ? current.deadlineAt : null,
+      deadlineScore: active ? current.deadlineScore ?? null : null,
       banked: banked ? {
         lastGrantAt: null,
         ...banked.peek(),

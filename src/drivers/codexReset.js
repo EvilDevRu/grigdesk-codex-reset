@@ -101,6 +101,8 @@ function parseForecast(data, now) {
   const quota = probabilities(data?.probabilities);
   const outlook = data?.reset_outlook;
   const combined = probabilities(outlook?.probabilities);
+  const deadlineAt = announcedDeadline(data?.latest_alert, now);
+  const score = data?.latest_alert?.score;
 
   if (!reset && quota.chance24h === null && quota.chance48h === null) {
     throw new Error('invalid_page');
@@ -111,7 +113,8 @@ function parseForecast(data, now) {
     ...quota,
     combined: outlook?.scope === 'global_or_new_banked'
       && (combined.chance24h !== null || combined.chance48h !== null) ? combined : null,
-    deadlineAt: announcedDeadline(data.latest_alert, now),
+    deadlineAt,
+    deadlineScore: deadlineAt && (score === 83 || score === 93) ? score : null,
   };
 }
 

@@ -24,6 +24,7 @@ export const forecast = {
   latest_alert: {
     kind: 'watch',
     state: 'active',
+    score: 93,
     window: {
       target_kind: 'deadline',
       target_at: DEADLINE,

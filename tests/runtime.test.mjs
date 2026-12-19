@@ -184,7 +184,7 @@ test('манифест v1: сервер, явный слот, PNG-иконка �
 test('установщик принимает пакет v1 с сервером, слотом и растровой иконкой без npm', async (t) => {
   const host = await fixture(t);
   const result = await validatePluginPackage(host.directory, {
-    version: '0.1.5',
+    version: '0.1.6',
     expectedId: 'codex-reset',
     reservedIds: new Set(),
     grigDeskVersion: '0.1.0',
@@ -197,7 +197,7 @@ test('установщик принимает пакет v1 с сервером,
   assert.deepEqual(result.npmDirs, []);
 });
 
-test('всплывашка пересчитывает давность из кэша и выбирает перевод по языку GrigDesk', async (t) => {
+test('всплывашка пересчитывает срок и давность из кэша на обоих языках', async (t) => {
   let now = Date.parse('2026-11-04T12:00:00.000Z');
   const resetAt = '2026-11-04T11:59:00.000Z';
   let calls = 0;
@@ -214,8 +214,9 @@ test('всплывашка пересчитывает давность из кэ
   const [resource] = parseProviderPluginUsage('codex-reset', first.json());
 
   assert.equal(first.statusCode, 200);
-  assert.equal(localizeProviderPluginResource(resource, 'ru').summary, '1 минуту назад');
-  assert.equal(localizeProviderPluginResource(resource, 'en').summary, '1 minute ago');
+  assert.equal(localizeProviderPluginResource(resource, 'ru').summary, 'в течение 15 мин');
+  assert.equal(localizeProviderPluginResource(resource, 'en').summary, 'within 15m');
+  assert.match(resource.note, /93 %.*1 минуту назад/);
 
   now += 4 * 60_000;
 
@@ -223,11 +224,22 @@ test('всплывашка пересчитывает давность из кэ
   const [updated] = parseProviderPluginUsage('codex-reset', next.json());
 
   assert.equal(next.statusCode, 200);
-  assert.equal(localizeProviderPluginResource(updated, 'ru').summary, '5 минут назад');
-  assert.equal(localizeProviderPluginResource(updated, 'en').summary, '5 minutes ago');
+  assert.equal(localizeProviderPluginResource(updated, 'ru').summary, 'в течение 11 мин');
+  assert.equal(localizeProviderPluginResource(updated, 'en').summary, 'within 11m');
+  assert.match(updated.note, /5 минут назад/);
+  assert.match(localizeProviderPluginResource(updated, 'en').note, /5 minutes ago/);
   assert.equal(calls, 1, 'пересчёт давности не требует нового запроса к источнику');
   assert.equal(host.signals().length, 1, 'пересчёт текста не меняет снимок источника');
   assert.equal((await host.app.inject('/api/ext/codex-reset/signal')).json().lastReset.at, resetAt);
+
+  now += 11 * 60_000;
+
+  const expired = await host.app.inject(url);
+  const [history] = parseProviderPluginUsage('codex-reset', expired.json());
+
+  assert.equal(history.summary, '16 минут назад');
+  assert.doesNotMatch(history.note, /93 %/);
+  assert.equal(calls, 1);
 });
 
 test('параллельные читатели получают один сетевой ответ и одно событие', async (t) => {

@@ -41,8 +41,10 @@ test('выдача и общий прогноз имеют отдельные с
   }, NOW);
 
   assert.equal(rows.length, 4);
-  assert.match(rows[0].note, /2026-11-05 05:30 UTC/);
-  assert.match(rows[0].translations.en.note, /announced/);
+  assert.equal(rows[0].summary, 'в течение 28 ч 30 мин');
+  assert.match(rows[0].note, /По анонсу/);
+  assert.doesNotMatch(rows[0].note, /%/);
+  assert.match(rows[0].translations.en.note, /Announced/);
   assert.equal(rows[1].summary, '0 % / 50 %');
   assert.equal(rows[2].summary, '1 минуту назад');
   assert.equal(rows[2].translations.en.summary, '1 minute ago');
@@ -51,6 +53,64 @@ test('выдача и общий прогноз имеют отдельные с
   assert.match(rows[3].label, /или/);
   assert.match(rows[3].translations.en.label, /or banked/);
   assert.deepEqual(rows.map((row) => row.tone), ['muted', 'muted', 'warn', 'muted']);
+});
+
+test('первым виден отсчёт до срока анонса, отдельно от давности и двух прогнозов', () => {
+  const now = Date.parse('2026-12-19T06:55:00Z');
+  const [reset, model] = providerResources({
+    ...signal,
+    deadlineAt: '2026-12-20T00:00:00Z',
+    deadlineScore: 93,
+    lastReset: { at: '2026-12-12T04:00:02Z' },
+    chance24h: 10,
+    chance48h: 19,
+  }, now);
+
+  assert.equal(reset.summary, 'в течение 17 ч 5 мин');
+  assert.equal(reset.translations.en.summary, 'within 17h 5m');
+  assert.match(reset.note, /GMT.*93 %.*7 дней назад/);
+  assert.match(reset.translations.en.note, /GMT.*93 %.*7 days ago/);
+  assert.equal(model.summary, '10 % / 19 %');
+  assert.match(model.note, /без учёта анонса/);
+  assert.match(model.translations.en.note, /excludes the announcement/);
+});
+
+test('отсчёт округляется вверх, исчезает при истечении срока или устаревании данных', () => {
+  const cases = [
+    [60 * 60_000, 'в течение 1 ч', 'within 1h'],
+    [59 * 60_000 + 1, 'в течение 1 ч', 'within 1h'],
+    [60_001, 'в течение 2 мин', 'within 2m'],
+    [1, 'в течение 1 мин', 'within 1m'],
+  ];
+
+  for (const [ms, ru, en] of cases) {
+    const deadlineAt = new Date(NOW + ms).toISOString();
+    const [reset] = providerResources({
+      ...signal,
+      lastReset: null,
+      deadlineAt,
+    }, NOW);
+
+    assert.equal(reset.summary, ru);
+    assert.equal(reset.translations.en.summary, en);
+    assert.doesNotMatch(reset.note, /Предыдущий/);
+  }
+
+  for (const patch of [
+    { deadlineAt: new Date(NOW).toISOString() },
+    { deadlineAt: new Date(NOW - 1).toISOString() },
+    { deadlineAt: 'invalid' },
+    { deadlineAt: new Date(NOW + 60_000).toISOString(), stale: true },
+  ]) {
+    const [reset] = providerResources({
+      ...signal,
+      deadlineScore: 93,
+      ...patch,
+    }, NOW);
+
+    assert.equal(reset.summary, '6 дней назад');
+    assert.doesNotMatch(reset.note, /анонсу|93 %/);
+  }
 });
 
 test('давность сброса: минуты, часы и дни с правильными окончаниями RU/EN', () => {
