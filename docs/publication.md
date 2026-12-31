@@ -33,10 +33,12 @@ Git-репозиторий разработки не является устан
 
 ```bash
 git diff --cached --check
-git commit -m "fix: show the announced reset countdown in Codex Reset 0.1.6"
-git tag -a v0.1.6 -m "Codex Reset 0.1.6"
-git push --atomic origin main refs/tags/v0.1.6
-gh release create v0.1.6 --verify-tag --title "Codex Reset 0.1.6" --notes-file notes.md
+git commit -m "fix: refresh changed reset deadlines in Codex Reset 0.1.7"
+git tag -a v0.1.7 -m "Codex Reset 0.1.7"
+git push --atomic origin main refs/tags/v0.1.7
+gh release create v0.1.7 --verify-tag --title "Codex Reset 0.1.7" --notes-file notes.md \
+  /absolute/path/to/artifacts/codex-reset-v0.1.7.tar.gz \
+  /absolute/path/to/artifacts/codex-reset-v0.1.7.tar.gz.sha256
 ```
 
 Стабильный тег обязан указывать на проверенный коммит с той же версией

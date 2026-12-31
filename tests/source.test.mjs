@@ -136,7 +136,7 @@ test('по одному запросу на ресурс, фиксированн
   results[0].banked.lastGrantAt = 'changed';
   at = Date.parse(DEADLINE);
 
-  const cached = await source.read();
+  const cached = source.peek();
 
   assert.equal(cached.deadlineAt, null);
   assert.equal(cached.deadlineScore, null);
@@ -195,6 +195,43 @@ test('сбой одного ресурса оставляет свежим др�
   assert.equal(staleForecast.banked.stale, false);
   assert.equal(globalThis.__codexResetExecution, undefined);
   await source.stop();
+});
+
+test('при ошибке обновления срока таймер скрыт до успешного ответа после Retry-After', async () => {
+  let time = NOW;
+  let attempts = 0;
+  const source = createSource({
+    now: () => time,
+    fetchImpl: async (url) => {
+      if (url === FEED) {
+        return Response.json(feed);
+      }
+
+      attempts += 1;
+
+      if (attempts === 2) {
+        return new Response(null, { status: 429, headers: { 'Retry-After': '600' } });
+      }
+
+      return Response.json(forecast);
+    },
+  });
+
+  assert.equal((await source.read()).deadlineAt, DEADLINE);
+  time += 60_000;
+
+  const failed = await source.read();
+
+  assert.equal(failed.stale, true);
+  assert.equal(failed.deadlineAt, null);
+  assert.equal(failed.deadlineScore, null);
+  assert.equal(failed.banked.stale, false);
+  time += 599_999;
+  assert.equal((await source.read()).deadlineAt, null);
+  assert.equal(attempts, 2);
+  time += 1;
+  assert.equal((await source.read()).deadlineAt, DEADLINE);
+  assert.equal(attempts, 3);
 });
 
 test('ограничение Retry-After и собственная пометка устаревшей ленты учитываются отдельно', async () => {

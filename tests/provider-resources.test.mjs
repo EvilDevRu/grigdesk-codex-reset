@@ -75,6 +75,18 @@ test('первым виден отсчёт до срока анонса, отд�
   assert.match(model.translations.en.note, /excludes the announcement/);
 });
 
+test('в подписи срок 14:59:59,999 виден как 15:00, отсчёт заканчивается точно в срок', () => {
+  const end = new Date(2027, 0, 1, 14, 59, 59, 999).getTime();
+  const deadlineAt = new Date(end).toISOString();
+  const active = { ...signal, deadlineAt };
+  const [reset] = providerResources(active, end - 1);
+
+  assert.match(reset.note, /15:00/);
+  assert.match(reset.translations.en.note, /15:00/);
+  assert.equal(reset.summary, 'в течение 1 мин');
+  assert.equal(providerResources(active, end)[0].label, 'Последний общий сброс');
+});
+
 test('отсчёт округляется вверх, исчезает при истечении срока или устаревании данных', () => {
   const cases = [
     [60 * 60_000, 'в течение 1 ч', 'within 1h'],

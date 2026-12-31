@@ -184,7 +184,7 @@ test('манифест v1: сервер, явный слот, PNG-иконка �
 test('установщик принимает пакет v1 с сервером, слотом и растровой иконкой без npm', async (t) => {
   const host = await fixture(t);
   const result = await validatePluginPackage(host.directory, {
-    version: '0.1.6',
+    version: '0.1.7',
     expectedId: 'codex-reset',
     reservedIds: new Set(),
     grigDeskVersion: '0.1.0',
@@ -198,7 +198,7 @@ test('установщик принимает пакет v1 с сервером,
 });
 
 test('всплывашка пересчитывает срок и давность из кэша на обоих языках', async (t) => {
-  let now = Date.parse('2026-11-04T12:00:00.000Z');
+  let now = Date.parse('2026-11-04T12:00:30.000Z');
   const resetAt = '2026-11-04T11:59:00.000Z';
   let calls = 0;
 
@@ -218,28 +218,53 @@ test('всплывашка пересчитывает срок и давност
   assert.equal(localizeProviderPluginResource(resource, 'en').summary, 'within 15m');
   assert.match(resource.note, /93 %.*1 минуту назад/);
 
-  now += 4 * 60_000;
+  now += 30_000;
 
   const next = await host.app.inject(url);
   const [updated] = parseProviderPluginUsage('codex-reset', next.json());
 
   assert.equal(next.statusCode, 200);
-  assert.equal(localizeProviderPluginResource(updated, 'ru').summary, 'в течение 11 мин');
-  assert.equal(localizeProviderPluginResource(updated, 'en').summary, 'within 11m');
-  assert.match(updated.note, /5 минут назад/);
-  assert.match(localizeProviderPluginResource(updated, 'en').note, /5 minutes ago/);
+  assert.equal(localizeProviderPluginResource(updated, 'ru').summary, 'в течение 14 мин');
+  assert.equal(localizeProviderPluginResource(updated, 'en').summary, 'within 14m');
+  assert.match(updated.note, /2 минуты назад/);
+  assert.match(localizeProviderPluginResource(updated, 'en').note, /2 minutes ago/);
   assert.equal(calls, 1, 'пересчёт давности не требует нового запроса к источнику');
   assert.equal(host.signals().length, 1, 'пересчёт текста не меняет снимок источника');
   assert.equal((await host.app.inject('/api/ext/codex-reset/signal')).json().lastReset.at, resetAt);
 
-  now += 11 * 60_000;
+  now += 14 * 60_000;
 
   const expired = await host.app.inject(url);
   const [history] = parseProviderPluginUsage('codex-reset', expired.json());
 
   assert.equal(history.summary, '16 минут назад');
   assert.doesNotMatch(history.note, /93 %/);
-  assert.equal(calls, 1);
+  assert.deepEqual(host.requests, [FORECAST, FEED, FORECAST]);
+});
+
+test('фоновый тик публикует перенос объявленного срока и обновляет статус без открытия панели', async (t) => {
+  const now = Date.parse('2026-11-04T12:00:00Z');
+  const alert = structuredClone(forecast.latest_alert);
+  const moved = '2026-11-05T12:15:00.000Z';
+
+  t.mock.timers.enable({ apis: ['Date', 'setInterval'], now });
+
+  const host = await fixture(t, async () => Response.json({ ...forecast, latest_alert: alert }));
+  const first = await host.app.inject('/api/ext/codex-reset/signal');
+
+  assert.equal(first.json().deadlineAt, alert.window.target_at);
+  alert.window.target_at = moved;
+  t.mock.timers.tick(60_000);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(host.requests, [FORECAST, FEED, FORECAST]);
+  assert.equal(host.signals().length, 2);
+  assert.equal(host.signals()[1].data.data.deadlineAt, moved);
+
+  const status = await host.app.inject('/api/ext/codex-reset/status');
+
+  assert.equal(status.json().deadlineAt, moved);
+  assert.equal(status.json().deadlineScore, 93);
+  assert.equal(host.requests.length, 3);
 });
 
 test('параллельные читатели получают один сетевой ответ и одно событие', async (t) => {

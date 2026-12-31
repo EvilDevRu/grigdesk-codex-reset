@@ -81,29 +81,37 @@ function resetText(signal, now, remaining, locale) {
     };
   }
 
+  const observation = signal.observation;
+  // В подписи округляем конец окна вверх. Сам отсчёт сохраняет точность источника.
+  const endMinute = Math.ceil((now + remaining) / 60_000) * 60_000;
   const deadline = new Intl.DateTimeFormat(ru ? 'ru' : 'en-GB', {
     day: 'numeric',
     month: 'short',
     hour: '2-digit',
     minute: '2-digit',
     timeZoneName: 'shortOffset',
-  }).format(new Date(signal.deadlineAt));
+  }).format(endMinute);
   const duration = countdown(remaining, locale);
-  const score = signal.deadlineScore == null ? '' : percentage(signal.deadlineScore);
+  const value = observation ? observation.score : signal.deadlineScore;
+  const score = value == null ? '' : percentage(value);
 
   if (ru) {
+    const time = observation ? 'Конец наблюдения' : 'По анонсу — до';
+
     return {
-      label: 'Общий сброс квоты',
-      summary: `в течение ${duration}`,
-      note: `По анонсу — до ${deadline}${score ? ` (оценка сайта ${score})` : ''}.`
+      label: observation ? 'До конца наблюдения' : 'Общий сброс квоты',
+      summary: observation ? duration : `в течение ${duration}`,
+      note: `${time} ${deadline}${score ? ` (оценка сайта ${score})` : ''}.`
         + (age ? ` Предыдущий сброс — ${age}.` : ''),
     };
   }
 
+  const time = observation ? `Observation ends at ${deadline}` : `Announced for ${deadline} or earlier`;
+
   return {
-    label: 'Global quota reset',
-    summary: `within ${duration}`,
-    note: `Announced for ${deadline} or earlier${score ? ` (site estimate ${score})` : ''}.`
+    label: observation ? 'Observation window ends in' : 'Global quota reset',
+    summary: observation ? duration : `within ${duration}`,
+    note: `${time}${score ? ` (site estimate ${score})` : ''}.`
       + (age ? ` Previous reset ${age}.` : ''),
   };
 }
@@ -136,7 +144,7 @@ function resource(key, snapshot, ru, en) {
  * выдач и совместным прогнозом, всего в слоте допустимо четыре строки.
  */
 export function providerResources(signal, now = Date.now()) {
-  const untilDeadline = Date.parse(signal.deadlineAt) - now;
+  const untilDeadline = Date.parse(signal.observation?.endsAt ?? signal.deadlineAt) - now;
   const remaining = !signal.stale && untilDeadline > 0 ? untilDeadline : 0;
   const reset = resource('last-reset', signal,
     resetText(signal, now, remaining, 'ru'),

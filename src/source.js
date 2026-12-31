@@ -1,6 +1,7 @@
 import { codexReset } from './drivers/codexReset.js';
 
 export const TTL_MS = 60 * 60_000;
+export const TICK_MS = 60_000;
 export const TIMEOUT_MS = 15_000;
 export const MAX_BYTES = 2 * 1024 * 1024;
 
@@ -15,7 +16,7 @@ const USER_AGENT = 'GrigDesk-Codex-Reset/0.1 (+https://grigdesk.com/)';
  * Читает поток с ограничением по фактическим байтам, включая распакованный ответ.
  * Content-Length используется только для раннего отказа, таймаут охватывает и тело.
  */
-async function readJson(response, signal) {
+async function readText(response, signal) {
   if (Number(response.headers.get('content-length')) > MAX_BYTES) {
     await response.body?.cancel();
 
@@ -42,8 +43,16 @@ async function readJson(response, signal) {
 
   signal.throwIfAborted();
 
+  return Buffer.concat(chunks, size).toString('utf8');
+}
+
+/**
+ * Ошибку разбора ответа API отдаём как ошибку формата.
+ * Фрагменты внешнего ответа не должны попадать в журнал или снимок.
+ */
+function parseJson(text) {
   try {
-    return JSON.parse(Buffer.concat(chunks, size).toString('utf8'));
+    return JSON.parse(text);
   } catch {
     throw new Error('invalid_page');
   }
@@ -109,45 +118,66 @@ function createReader(resource, { fetchImpl, now, timeoutMs }) {
   }
 
   /**
+   * Для API и дополнительных данных действуют один транспорт и один лимит тела.
+   * Все адреса строит драйвер, переход по перенаправлениям запрещён.
+   */
+  async function load(url, accept, signal) {
+    signal.throwIfAborted();
+
+    const response = await fetchImpl(url, {
+      headers: {
+        accept,
+        'user-agent': USER_AGENT,
+      },
+      redirect: 'error',
+      credentials: 'omit',
+      signal,
+    });
+
+    if (!response.ok) {
+      await response.body?.cancel();
+
+      throw Object.assign(new Error('http_error'), { retryAt: retryAfter(response, now()) });
+    }
+
+    return readText(response, signal);
+  }
+
+  /**
    * Отмена принадлежит конкретной попытке. Даже позднее завершение после
    * повторного включения не меняет ни данные, ни паузу следующей попытки.
    */
   async function request(owner) {
     const signal = AbortSignal.any([owner.signal, AbortSignal.timeout(timeoutMs)]);
-    let retryAt = 0;
 
     try {
-      const response = await fetchImpl(resource.url, {
-        headers: {
-          accept: 'application/json',
-          'user-agent': USER_AGENT,
-        },
-        redirect: 'error',
-        credentials: 'omit',
-        signal,
-      });
-
-      if (!response.ok) {
-        retryAt = retryAfter(response, now());
-        await response.body?.cancel();
-
-        throw new Error('http_error');
-      }
-
-      const data = await readJson(response, signal);
+      const data = parseJson(await load(resource.url, 'application/json', signal));
       const parsed = resource.parse(data, now());
 
       signal.throwIfAborted();
+
+      if (resource.observation) {
+        // Недоступность окна наблюдения не отменяет успешное чтение API.
+        // Суммарный таймаут попытки и отмена при выключении остаются общими.
+        const read = (url, accept) => load(url, accept, signal);
+
+        parsed.observation = await resource.observation(data, now(), read).catch(() => null);
+        owner.signal.throwIfAborted();
+      }
+
       good = {
         at: now(),
         parsed,
       };
       error = null;
-      nextTry = good.at + TTL_MS;
+
+      // Сайт может перенести срок, сохранив идентификатор анонса. Минуту
+      // отсчитываем от начала запроса, чтобы его длительность не съела следующий тик.
+      nextTry = parsed.deadlineAt ? triedAt + TICK_MS : good.at + TTL_MS;
     } catch (cause) {
       if (!owner.signal.aborted) {
         error = errorCode(cause, signal);
-        nextTry = Math.max(now() + RETRY_MS, retryAt);
+        nextTry = Math.max(now() + RETRY_MS, cause?.retryAt ?? 0);
       }
     }
   }
@@ -225,7 +255,9 @@ export function createSource({
    */
   function peek() {
     const current = forecast.peek();
-    const active = !current.stale && Date.parse(current.deadlineAt) > now();
+    const time = now();
+    const active = !current.stale && Date.parse(current.deadlineAt) > time;
+    const observing = !active && !current.stale && Date.parse(current.observation?.endsAt) > time;
 
     return {
       providerId: 'codex',
@@ -241,6 +273,7 @@ export function createSource({
       combined: current.combined ? { ...current.combined } : null,
       deadlineAt: active ? current.deadlineAt : null,
       deadlineScore: active ? current.deadlineScore ?? null : null,
+      observation: observing ? { ...current.observation } : null,
       banked: banked ? {
         lastGrantAt: null,
         ...banked.peek(),

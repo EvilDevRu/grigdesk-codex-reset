@@ -1,8 +1,7 @@
-import { createSource, drivers } from './src/source.js';
+import { createSource, drivers, TICK_MS } from './src/source.js';
 import { providerResources } from './src/providerResources.js';
 
 const PLUGIN_ID = 'codex-reset';
-const TICK_MS = 60_000;
 
 function driverFor(homepage) {
   return drivers.find((driver) => driver.homepage === homepage);
@@ -98,7 +97,7 @@ export default async function codexResetPlugin(app, options = {}) {
   }
 
   /**
-   * Минутный тик проверяет TTL, но успешная загрузка выполняется раз в час.
+   * Минутный тик проверяет срок следующего запроса каждого ресурса.
    * Первый запрос не задерживает запуск GrigDesk и не держит процесс открытым.
    */
   function start() {
